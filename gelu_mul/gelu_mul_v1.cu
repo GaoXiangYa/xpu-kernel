@@ -58,7 +58,7 @@ __global__ void gelu_mul_kernel_v1(const bf16* __restrict__ input, bf16* __restr
   const int row = blockIdx.y;
   const int col = blockIdx.x * (blockDim.x << 1) + (threadIdx.x << 1);
 
-  if (col < hidden_size) {
+  if (col + 1 < hidden_size) {
     const int input_base = (row << 1) * hidden_size + col;
     const float2 v = __bfloat1622float2(*reinterpret_cast<const bf162*>(input + input_base));
     const float2 gelu2 = gelu2_exact(v);

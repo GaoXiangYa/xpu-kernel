@@ -46,6 +46,17 @@ function(add_kernel_op op_name)
   endif()
   list(SORT op_version_sources)
 
+  # Every version file is written to be directly submittable to the OJ (it
+  # defines its own run_kernel). When several versions are linked into the same
+  # local test/benchmark binary, keep the entry point only from v0.
+  foreach(version_source IN LISTS op_version_sources)
+    get_filename_component(version_name "${version_source}" NAME)
+    if(NOT version_name MATCHES "_v0[.]cu$")
+      set_source_files_properties("${version_source}" PROPERTIES
+        COMPILE_DEFINITIONS "XPU_DISABLE_OJ_ENTRY")
+    endif()
+  endforeach()
+
   set(op_test_source "${op_dir}/${op_name}_test.cpp")
   if(NOT EXISTS "${op_test_source}")
     message(FATAL_ERROR
