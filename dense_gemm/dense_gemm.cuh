@@ -20,6 +20,8 @@ void launch_v0(const bf16* A, const bf16* B, bf16* C, int64_t M, int64_t N, int6
 
 void launch_v1(const bf16* A, const bf16* B, bf16* C, int64_t M, int64_t N, int64_t K, cudaStream_t stream = nullptr);
 
+void launch_v2(const bf16* A, const bf16* B, bf16* C, int64_t M, int64_t N, int64_t K, cudaStream_t stream = nullptr);
+
 struct Variant {
   const char* name;
   LaunchFn launch;
@@ -29,6 +31,7 @@ struct Variant {
 inline constexpr Variant kVariants[] = {
     {"v0_naive", &launch_v0},
     {"v1", &launch_v1},
+    {"v2", &launch_v2},
 };
 
 inline constexpr int kNumVariants = static_cast<int>(sizeof(kVariants) / sizeof(kVariants[0]));
