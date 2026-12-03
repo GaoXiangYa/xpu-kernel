@@ -22,6 +22,8 @@ void launch_v1(const bf16* A, const bf16* B, bf16* C, int64_t M, int64_t N, int6
 
 void launch_v2(const bf16* A, const bf16* B, bf16* C, int64_t M, int64_t N, int64_t K, cudaStream_t stream = nullptr);
 
+void launch_v3(const bf16* A, const bf16* B, bf16* C, int64_t M, int64_t N, int64_t K, cudaStream_t stream = nullptr);
+
 struct Variant {
   const char* name;
   LaunchFn launch;
