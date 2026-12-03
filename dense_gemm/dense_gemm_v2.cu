@@ -17,6 +17,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 
@@ -34,7 +35,8 @@ __host__ __device__ __forceinline__ float bf16_to_float(bf16 value) {
 }
 
 template <int BM, int BK, int TM>
-static __forceinline__ __device__ void load_a_shared(const bf16* __restrict__ src, bf16* dst, int M, int K, int col_st) {
+static __forceinline__ __device__ void load_a_shared(const bf16* __restrict__ src, bf16* dst, int M, int K,
+                                                     int col_st) {
   const int ty = threadIdx.y;  // 0 ~ BM / TM
   const int tx = threadIdx.x;  // 0 ~ BN / TN
   const int row_st = blockIdx.y * BM;
@@ -50,7 +52,8 @@ static __forceinline__ __device__ void load_a_shared(const bf16* __restrict__ sr
 }
 
 template <int BN, int BK, int TN>
-static __forceinline__ __device__ void load_b_shared(const bf16* __restrict__ src, bf16* dst, int N, int K, int col_st) {
+static __forceinline__ __device__ void load_b_shared(const bf16* __restrict__ src, bf16* dst, int N, int K,
+                                                     int col_st) {
   const int ty = threadIdx.y;  // 0 ~ BM / TM
   const int tx = threadIdx.x;  // 0 ~ BN / TN
   const int row_st = blockIdx.x * BN;
@@ -65,49 +68,43 @@ static __forceinline__ __device__ void load_b_shared(const bf16* __restrict__ sr
   }
 }
 
-template <int BM, int BN, int BK, int TN, int TM>
+template <int BN, int BM, int BK, int TN, int TM, int PAD = 1>
 __global__ void dense_gemm_kernel_v2(const bf16* __restrict__ A, const bf16* __restrict__ B, bf16* __restrict__ C,
                                      int64_t M, int64_t N, int64_t K) {
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
-  const int64_t col_st = (int64_t)blockIdx.x * BN + tx * TN;
-  const int64_t row_st = (int64_t)blockIdx.y * BM + ty * TM;
+  const int col_st = blockIdx.x * BN + tx * TN;
+  const int row_st = blockIdx.y * BM + ty * TM;
 
-  __shared__ bf16 As[BM][BK + 4];
-  __shared__ bf16 Bs[BN][BK + 4];
+  constexpr int LDS = BK + PAD;
 
-  bf16 reg_A[TM];
-  bf16 reg_B[TN];
-  float reg_C[TM][TN];
+  __shared__ bf16 As[BM][LDS];
+  __shared__ bf16 Bs[BN][LDS];
 
-#pragma unroll
-  for (int i = 0; i < TM; ++i) {
-#pragma unroll
-    for (int j = 0; j < TN; ++j) {
-      reg_C[i][j] = bf16_from_float(0.f);
-    }
-  }
+  double reg_A[TM];
+  double reg_B[TN];
+  double reg_C[TM][TN] = {};
 
   for (int k = 0; k < K; k += BK) {
-    load_a_shared<BM, BK + 4, TM>(A, &As[0][0], M, K, k);
-    load_b_shared<BN, BK + 4, TN>(B, &Bs[0][0], N, K, k);
-    
+    load_a_shared<BM, LDS, TM>(A, &As[0][0], M, K, k);
+    load_b_shared<BN, LDS, TN>(B, &Bs[0][0], N, K, k);
+
     __syncthreads();
 
     for (int ik = 0; ik < BK; ++ik) {
 #pragma unroll
       for (int m = 0; m < TM; ++m) {
-        reg_A[m] = As[ty * TM + m][ik];
+        reg_A[m] = static_cast<double>(bf16_from_float(As[ty * TM + m][ik]));
       }
 #pragma unroll
       for (int n = 0; n < TN; ++n) {
-        reg_B[n] = Bs[tx * TN + n][ik];
+        reg_B[n] = static_cast<double>(bf16_from_float(Bs[tx * TN + n][ik]));
       }
 #pragma unroll
       for (int m = 0; m < TM; ++m) {
 #pragma unroll
         for (int n = 0; n < TN; ++n) {
-          reg_C[m][n] += bf16_to_float(reg_A[m]) * bf16_to_float(reg_B[n]);
+          reg_C[m][n] = __fma_rn(reg_A[m], reg_B[n], reg_C[m][n]);
         }
       }
     }
@@ -115,12 +112,14 @@ __global__ void dense_gemm_kernel_v2(const bf16* __restrict__ A, const bf16* __r
     __syncthreads();
   }
 
+#pragma unroll
   for (int m = 0; m < TM; ++m) {
+#pragma unroll
     for (int n = 0; n < TN; ++n) {
       const int64_t row = row_st + m;
       const int64_t col = col_st + n;
       if (row < M && col < N) {
-        C[row * N + col] = bf16_from_float(reg_C[m][n]);
+        C[row * N + col] = __double2bfloat16(reg_C[m][n]);
       }
     }
   }
@@ -157,7 +156,7 @@ void launch_v2(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C,
     const int64_t rows = std::min(chunk_rows, M - m0);
     const int64_t grid_y_chunk = (rows + kBM - 1) / kBM;
     dim3 grid(grid_x, grid_y_chunk);
-    dense_gemm_kernel_v2<kBN, kBM, kBK, kTN, kTM><<<grid, block, 0, stream>>>(A + m0 * K, B, C + m0 * N, rows, N, K);
+    dense_gemm_kernel_v2<kBN, kBM, kBK, kTN, kTM, 4><<<grid, block, 0, stream>>>(A + m0 * K, B, C + m0 * N, rows, N, K);
   }
 }
 
