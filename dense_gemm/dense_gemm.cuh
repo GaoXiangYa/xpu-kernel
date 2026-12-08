@@ -34,6 +34,7 @@ inline constexpr Variant kVariants[] = {
     {"v0_naive", &launch_v0},
     {"v1", &launch_v1},
     {"v2", &launch_v2},
+    {"v3", &launch_v3},
 };
 
 inline constexpr int kNumVariants = static_cast<int>(sizeof(kVariants) / sizeof(kVariants[0]));

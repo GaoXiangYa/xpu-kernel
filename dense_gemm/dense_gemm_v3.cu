@@ -56,79 +56,60 @@ __device__ __forceinline__ double4_32a vector_fma(const double4_32a& a, const do
                           __fma_rn(a.w, b.w, c.w));
 }
 
-template <int ROWS, int LDS, int TM>
-static __forceinline__ __device__ void load_a_shared(const bf16* __restrict__ src, bf16* dst, int M, int K,
-                                                     int col_st) {
-  const int ty = threadIdx.y;  // 0 ~ BM / TM
-  const int tx = threadIdx.x;  // 0 ~ BN / TN
-  const int row_st = blockIdx.y * ROWS;
-  const int thread_size = blockDim.x * blockDim.y;
-  const int thread_id = ty * blockDim.x + tx;
-  for (int idx = thread_id; idx < ROWS * LDS; idx += thread_size) {
-    const int r = idx / LDS;
-    const int c = idx % LDS;
-    const int64_t gr = row_st + r;
-    const int64_t gc = col_st + c;
-    dst[c * LDS + r] = (gr < M && gc < K) ? src[gr * K + gc] : bf16_from_float(0.f);
+template <int ROWS, int LDS>
+static __forceinline__ __device__ void load_shared(const bf16* __restrict__ src, bf16* dst, int64_t row_size,
+                                                   int64_t col_size, int64_t row_st, int64_t col_st) {
+  const int ty = threadIdx.y;
+  const int tx = threadIdx.x;
+  const int64_t num_threads = (int64_t)blockDim.x * blockDim.y;
+  const int64_t thread_id = (int64_t)ty * blockDim.x + tx;
+
+  for (int idx = thread_id; idx < ROWS * LDS; idx += num_threads) {
+    int r = idx / LDS;
+    int c = idx % LDS;
+    const int gr = row_st + r;
+    const int gc = col_st + c;
+    dst[r * LDS + c] = (gr < row_size && gc < col_size) ? src[gr * col_size + gc] : bf16_from_float(0.f);
   }
 }
 
-template <int ROWS, int LDS, int TM, int VEC_SIZE = 4>
-static __forceinline__ __device__ void load_a_shared_vec(const bf16* __restrict__ src, bf16* dst, int M, int K,
-                                                         int col_st) {
-  const int ty = threadIdx.y;  // 0 ~ BM / TM
-  const int tx = threadIdx.x;  // 0 ~ BN / TN
-  const int row_st = blockIdx.y * ROWS;
-  const int thread_size = blockDim.x * blockDim.y;
-  const int thread_id = ty * blockDim.x + tx;
-  for (int idx = thread_id; idx < ROWS * LDS / VEC_SIZE; idx += thread_size) {
-    const int r = idx / LDS;
-    const int c = idx % LDS * VEC_SIZE;
+template <int ROWS, int LDS, int VEC_SIZE = 8>
+static __forceinline__ __device__ void load_shared_vectorized(const bf16* __restrict__ src, bf16* dst, int64_t row_size,
+                                                              int64_t col_size, int64_t row_st, int64_t col_st) {
+  const int ty = threadIdx.y;
+  const int tx = threadIdx.x;
+  static_assert(LDS % VEC_SIZE == 0, "LDS cannot mod VEC_SIZE");
+  const int64_t vec_per_row = LDS / VEC_SIZE;
+  const int64_t num_threads = blockDim.x * blockDim.y;
+  const int64_t thread_id = (int64_t)ty * blockDim.x + tx;
+  int64_t idx = thread_id;
+
+  for (; idx < ROWS * vec_per_row; idx += num_threads) {
+    int64_t r = idx / vec_per_row;
+    int64_t c = idx % vec_per_row * VEC_SIZE;
     const int64_t gr = row_st + r;
+    const int64_t gc = col_st + c;
+    bf16* dst_ptr = dst + r * LDS + c;
+    if (gr >= row_size || gc >= col_size) {
+      *reinterpret_cast<uint4*>(dst_ptr) = make_uint4(0u, 0u, 0u, 0u);
+
+      continue;
+    }
+    if (gc + VEC_SIZE <= col_size) {
+      const bf16* src_ptr = src + gr * col_size + gc;
+
+      if ((reinterpret_cast<uintptr_t>(src_ptr) & 0xF) == 0) {
+        *reinterpret_cast<uint4*>(dst_ptr) = *reinterpret_cast<const uint4*>(src_ptr);
+        continue;
+      }
+    }
 #pragma unroll
     for (int v = 0; v < VEC_SIZE; ++v) {
-      const int64_t gc = col_st + c + v;
-      dst[c * LDS + r] = (gr < M && gc < K) ? src[gr * K + gc] : bf16_from_float(0.f);
+      dst_ptr[v] = (gr < row_size && gc + v < col_size) ? src[gr * col_size + gc + v] : bf16_from_float(0.0f);
     }
   }
 }
 
-template <int ROWS, int LDS, int TN>
-static __forceinline__ __device__ void load_b_shared(const bf16* __restrict__ src, bf16* dst, int N, int K,
-                                                     int col_st) {
-  const int ty = threadIdx.y;  // 0 ~ BM / TM
-  const int tx = threadIdx.x;  // 0 ~ BN / TN
-  const int row_st = blockIdx.x * ROWS;
-  const int thread_size = blockDim.x * blockDim.y;
-  const int thread_id = ty * blockDim.x + tx;
-  for (int idx = thread_id; idx < ROWS * LDS; idx += thread_size) {
-    const int r = idx / LDS;
-    const int c = idx % LDS;
-    const int64_t gr = row_st + r;
-    const int64_t gc = col_st + c;
-    dst[c * LDS + r] = (gr < N && gc < K) ? src[gr * K + gc] : bf16_from_float(0.f);
-  }
-}
-
-template <int ROWS, int LDS, int TN, int VEC_SIZE = 4>
-static __forceinline__ __device__ void load_b_shared_vec(const bf16* __restrict__ src, bf16* dst, int N, int K,
-                                                         int col_st) {
-  const int ty = threadIdx.y;  // 0 ~ BM / TM
-  const int tx = threadIdx.x;  // 0 ~ BN / TN
-  const int row_st = blockIdx.x * ROWS;
-  const int thread_size = blockDim.x * blockDim.y;
-  const int thread_id = ty * blockDim.x + tx;
-  for (int idx = thread_id; idx < ROWS * LDS / VEC_SIZE; idx += thread_size) {
-    const int r = idx / LDS;
-    const int c = idx % LDS * VEC_SIZE;
-    const int64_t gr = row_st + r;
-    const int64_t gc = col_st + c;
-#pragma unroll
-    for (int v = 0; v < VEC_SIZE; ++v) {
-      dst[c * LDS + r] = (gr < N && gc < K) ? src[gr * K + gc] : bf16_from_float(0.f);
-    }
-  }
-}
 __device__ __forceinline__ void store_bf16x4(bf16* __restrict__ C, const double4_32a& v, int64_t row, int64_t col,
                                              int64_t M, int64_t N) {
   if (row >= M || col >= N) {
@@ -160,50 +141,68 @@ __device__ __forceinline__ void store_bf16x4(bf16* __restrict__ C, const double4
   }
 }
 
+static __device__ __forceinline__ void broadcast_fma(const double reg_A, const double4_32a& reg_B, double4_32a& reg_C) {
+  reg_C.x = __fma_rn(reg_A, reg_B.x, reg_C.x);
+  reg_C.y = __fma_rn(reg_A, reg_B.y, reg_C.y);
+  reg_C.z = __fma_rn(reg_A, reg_B.z, reg_C.z);
+  reg_C.w = __fma_rn(reg_A, reg_B.w, reg_C.w);
+}
+
+static __device__ __forceinline__ void broadcast_fma_fp32(float a, const float4& b, float4& c) {
+  c.x = __fmaf_rn(a, b.x, c.x);
+  c.y = __fmaf_rn(a, b.y, c.y);
+  c.z = __fmaf_rn(a, b.z, c.z);
+  c.w = __fmaf_rn(a, b.w, c.w);
+}
+
+static __device__ __forceinline__ void accumulate_fp64(const float4& src, double4_32a& dst) {
+  dst.x += static_cast<double>(src.x);
+  dst.y += static_cast<double>(src.y);
+  dst.z += static_cast<double>(src.z);
+  dst.w += static_cast<double>(src.w);
+}
+
 template <int BN, int BM, int BK, int TN, int TM, int PAD = 1>
 __global__ void dense_gemm_kernel_v3(const bf16* __restrict__ A, const bf16* __restrict__ B, bf16* __restrict__ C,
                                      int64_t M, int64_t N, int64_t K) {
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
-  const int col_st = blockIdx.x * BN + tx * TN;
-  const int row_st = blockIdx.y * BM + ty * TM;
+  const int64_t col_st = (int64_t)blockIdx.x * BN + tx * TN;
+  const int64_t row_st = (int64_t)blockIdx.y * BM + ty * TM;
 
-  __shared__ bf16 As[BK][BM];
-  __shared__ bf16 Bs[BK][BN];
+  constexpr int LDS = BK + PAD;
 
-  double4_32a reg_A;
-  double4_32a reg_B;
+  __shared__ __align__(16) bf16 As[BM][LDS];
+  __shared__ __align__(16) bf16 Bs[BN][LDS];
+
+  // double4_32a reg_A;
+  // double4_32a reg_B;
   double4_32a reg_C[4] = {};
 
   for (int k = 0; k < K; k += BK) {
-    load_a_shared_vec<BM, BK, TM>(A, &As[0][0], M, K, k);
-    load_b_shared_vec<BN, BK, TN>(B, &Bs[0][0], N, K, k);
+    load_shared_vectorized<BM, LDS>(A, &As[0][0], M, K, blockIdx.y * BM, k);
+    load_shared_vectorized<BN, LDS>(B, &Bs[0][0], N, K, blockIdx.x * BN, k);
 
     __syncthreads();
 
+    float4 partial_C[4] = {};
+
     for (int ik = 0; ik < BK; ++ik) {
-      reg_A = unpack_bf16x4_to_double4(*reinterpret_cast<uint2*>(&As[ik][ty * TM]));
-      reg_B = unpack_bf16x4_to_double4(*reinterpret_cast<uint2*>(&Bs[ik][tx * TM]));
+      const float4 reg_A = make_float4(bf16_to_float(As[ty * TM + 0][ik]), bf16_to_float(As[ty * TM + 1][ik]),
+                                       bf16_to_float(As[ty * TM + 2][ik]), bf16_to_float(As[ty * TM + 3][ik]));
 
-      reg_C[0].x = __fma_rn(reg_A.x, reg_B.x, reg_C[0].x);
-      reg_C[0].y = __fma_rn(reg_A.x, reg_B.y, reg_C[0].y);
-      reg_C[0].z = __fma_rn(reg_A.x, reg_B.z, reg_C[0].z);
-      reg_C[0].w = __fma_rn(reg_A.x, reg_B.w, reg_C[0].w);
+      const float4 reg_B = make_float4(bf16_to_float(Bs[tx * TN + 0][ik]), bf16_to_float(Bs[tx * TN + 1][ik]),
+                                       bf16_to_float(Bs[tx * TN + 2][ik]), bf16_to_float(Bs[tx * TN + 3][ik]));
 
-      reg_C[1].x = __fma_rn(reg_A.y, reg_B.x, reg_C[1].x);
-      reg_C[1].y = __fma_rn(reg_A.y, reg_B.y, reg_C[1].y);
-      reg_C[1].z = __fma_rn(reg_A.y, reg_B.z, reg_C[1].z);
-      reg_C[1].w = __fma_rn(reg_A.y, reg_B.w, reg_C[1].w);
+      broadcast_fma_fp32(reg_A.x, reg_B, partial_C[0]);
+      broadcast_fma_fp32(reg_A.y, reg_B, partial_C[1]);
+      broadcast_fma_fp32(reg_A.z, reg_B, partial_C[2]);
+      broadcast_fma_fp32(reg_A.w, reg_B, partial_C[3]);
+    }
 
-      reg_C[2].x = __fma_rn(reg_A.z, reg_B.x, reg_C[2].x);
-      reg_C[2].y = __fma_rn(reg_A.z, reg_B.y, reg_C[2].y);
-      reg_C[2].z = __fma_rn(reg_A.z, reg_B.z, reg_C[2].z);
-      reg_C[2].w = __fma_rn(reg_A.z, reg_B.w, reg_C[2].w);
-
-      reg_C[3].x = __fma_rn(reg_A.w, reg_B.x, reg_C[3].x);
-      reg_C[3].y = __fma_rn(reg_A.w, reg_B.y, reg_C[3].y);
-      reg_C[3].z = __fma_rn(reg_A.w, reg_B.z, reg_C[3].z);
-      reg_C[3].w = __fma_rn(reg_A.w, reg_B.w, reg_C[3].w);
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      accumulate_fp64(partial_C[m], reg_C[m]);
     }
 
     __syncthreads();
@@ -233,7 +232,6 @@ void launch_v3(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C,
   constexpr int kDimY = (kBM + kTM - 1) / kTM;
 
   const int64_t grid_x = (N + kBN - 1) / kBN;
-  // const int64_t grid_y = (M + kDimY - 1) / kDimY;
 
   constexpr int kMaxGridY = 65535;
   constexpr int kMaxGridX = (int64_t(1) << 31) - 1;
@@ -246,7 +244,7 @@ void launch_v3(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C,
     const int64_t rows = std::min(chunk_rows, M - m0);
     const int64_t grid_y_chunk = (rows + kBM - 1) / kBM;
     dim3 grid(grid_x, grid_y_chunk);
-    dense_gemm_kernel_v3<kBN, kBM, kBK, kTN, kTM, 4><<<grid, block, 0, stream>>>(A + m0 * K, B, C + m0 * N, rows, N, K);
+    dense_gemm_kernel_v3<kBN, kBM, kBK, kTN, kTM, 8><<<grid, block, 0, stream>>>(A + m0 * K, B, C + m0 * N, rows, N, K);
   }
 }
 
